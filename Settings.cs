@@ -1,5 +1,6 @@
-using System.Text.Encodings.Web;
+﻿using System.Text.Encodings.Web;
 using System.Text.Json;
+using Microsoft.Win32;
 
 namespace ShellRedirector
 {
@@ -48,9 +49,71 @@ namespace ShellRedirector
 
     internal static class SettingsUpgrader
     {
-        internal const string SteamCommand = @"C:\Program Files (x86)\Steam\steam.exe";
+        // Steam's default install location, only used when the registry has no answer for us.
+        internal const string SteamCommandFallback = @"C:\Program Files (x86)\Steam\steam.exe";
         internal const string SteamArguments = "steam://open/bigpicture";
         internal const string SteamEntryName = "Steam Big Picture";
+
+        private static string CachedSteamCommand = null;
+
+        // Where Steam actually lives. Steam records the full path to its own executable in
+        // HKCU\Software\Valve\Steam\SteamExe when it runs, which is the only reliable answer for
+        // anyone who didn't install Steam into the default folder. Cached because the answer can't
+        // change within one run.
+        internal static string GetSteamCommand()
+        {
+            if (CachedSteamCommand == null)
+            {
+                string SteamExe = null;
+
+                try
+                {
+                    using (RegistryKey SteamKey = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam"))
+                    {
+                        SteamExe = SteamKey?.GetValue("SteamExe") as string;
+                    }
+                }
+                catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is System.Security.SecurityException)
+                {
+                    // A hive we can't read is no different from a key that isn't in it.
+                }
+
+                CachedSteamCommand = NormalizeSteamCommand(SteamExe);
+            }
+
+            return CachedSteamCommand;
+        }
+
+        // Steam writes that value with forward slashes ("c:/program files (x86)/steam/steam.exe"),
+        // which is an odd thing to end up in a settings file somebody has to read and edit by hand,
+        // so turn it back into a normal Windows path. Anything we can't turn into a path falls back
+        // to the default install location. The file itself isn't checked for: a Steam library on a
+        // drive that isn't mounted yet at logon still has a correct path in the registry.
+        private static string NormalizeSteamCommand(string SteamExe)
+        {
+            string TrimmedSteamExe = SteamExe?.Trim();
+
+            if (string.IsNullOrEmpty(TrimmedSteamExe))
+            {
+                return SteamCommandFallback;
+            }
+
+            try
+            {
+                // Only an absolute path means anything in a settings file: a relative one would be
+                // resolved against whatever folder the shell happens to start in.
+                if (!Path.IsPathRooted(TrimmedSteamExe))
+                {
+                    return SteamCommandFallback;
+                }
+
+                return Path.GetFullPath(TrimmedSteamExe);
+            }
+            catch (Exception e) when (e is ArgumentException || e is NotSupportedException || e is PathTooLongException)
+            {
+                return SteamCommandFallback;
+            }
+        }
 
         // Hand-edited settings files are common, so be forgiving when reading them.
         private static readonly JsonSerializerOptions ReadOptions = new JsonSerializerOptions
@@ -181,24 +244,31 @@ namespace ShellRedirector
             SettingsToUpgrade.Version = SettingsVersion.CommandEntries;
         }
 
-        // Returns the entry that would run for this device ID, or null if none of them match.
-        internal static SettingsEntry FindEntryForDevice(Settings SettingsToSearch, string DeviceID)
+        // Returns every entry that matches any of the given device IDs, in the order the
+        // entries are defined in the settings file.
+        internal static List<SettingsEntry> FindEntriesForDeviceIDs(Settings SettingsToSearch, IEnumerable<string> DeviceIDs)
         {
+            List<string> DeviceIDList = DeviceIDs.ToList();
+            List<SettingsEntry> MatchedEntries = new List<SettingsEntry>();
+
             foreach (SettingsEntry Entry in SettingsToSearch.Entries)
             {
-                if (Entry.MatchesDevice(DeviceID))
+                if (Entry.DeviceIDs.Any(EntryDeviceID => DeviceIDList.Any(MatchedID => string.Equals(MatchedID, EntryDeviceID, StringComparison.OrdinalIgnoreCase))))
                 {
-                    return Entry;
+                    MatchedEntries.Add(Entry);
                 }
             }
 
-            return null;
+            return MatchedEntries;
         }
 
         // Returns the Steam Big Picture entry, creating it if the settings don't have one yet.
-        // Used to hold the device IDs migrated from the legacy SteamMonitors list.
+        // Used to hold the device IDs migrated from the legacy SteamMonitors list, and the ones
+        // first-time setup offers up, so a new entry points at wherever Steam is on this machine.
         internal static SettingsEntry GetSteamEntry(Settings SettingsToSearch)
         {
+            string SteamCommand = GetSteamCommand();
+
             SettingsEntry SteamEntry = SettingsToSearch.Entries.FirstOrDefault(Entry =>
                 string.Equals(Entry.Command, SteamCommand, StringComparison.OrdinalIgnoreCase) &&
                 string.Equals(Entry.Arguments, SteamArguments, StringComparison.OrdinalIgnoreCase));
